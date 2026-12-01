@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -21,13 +20,13 @@ import (
 )
 
 type FileItem struct {
-	Name         string    `json:"name"`
-	Size         int64     `json:"size"`
-	HumanSize    string    `json:"humanSize"`
-	ModTime      time.Time `json:"modTime"`
-	MimeType     string    `json:"mimeType"`
-	DownloadURL  string    `json:"downloadUrl"`
-	PreviewURL   string    `json:"previewUrl"`
+	Name        string    `json:"name"`
+	Size        int64     `json:"size"`
+	HumanSize   string    `json:"humanSize"`
+	ModTime     time.Time `json:"modTime"`
+	MimeType    string    `json:"mimeType"`
+	DownloadURL string    `json:"downloadUrl"`
+	PreviewURL  string    `json:"previewUrl"`
 }
 
 type ServerInfo struct {
@@ -36,22 +35,7 @@ type ServerInfo struct {
 	URLs []string `json:"urls"`
 }
 
-type ClipboardStore struct {
-	sync.RWMutex
-	Content   string    `json:"content"`
-	UpdatedAt time.Time `json:"updatedAt"`
-}
-
-var (
-	uploadDir      = "./uploads"
-	clipboardStore = &ClipboardStore{
-		Content:   "",
-		UpdatedAt: time.Now(),
-	}
-	broker = &EventBroker{
-		clients: make(map[chan string]bool),
-	}
-)
+const uploadDir = "./uploads"
 
 type EventBroker struct {
 	sync.Mutex
@@ -150,31 +134,22 @@ func sanitizeFilename(name string) string {
 	return clean
 }
 
-func getUniqueFilename(dir, originalName string) string {
-	clean := sanitizeFilename(originalName)
-	target := filepath.Join(dir, clean)
-
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return clean
-	}
-
-	ext := filepath.Ext(clean)
-	base := strings.TrimSuffix(clean, ext)
-
+func (s *roomStore) createUpload(dir, originalName string) (*os.File, error) {
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	name := sanitizeFilename(originalName)
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
-		newName := fmt.Sprintf("%s (%d)%s", base, i, ext)
-		if _, err := os.Stat(filepath.Join(dir, newName)); os.IsNotExist(err) {
-			return newName
+		file, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if !os.IsExist(err) {
+			return file, err
 		}
+		name = fmt.Sprintf("%s (%d)%s", base, i, ext)
 	}
 }
 
 func main() {
-	// 确保上传目录存在
-	if err := os.MkdirAll(uploadDir, 0755); err != nil {
-		panic("Failed to create upload dir: " + err.Error())
-	}
-
 	portFlag := flag.Int("port", 8999, "Server port")
 	flag.Parse()
 
@@ -183,6 +158,40 @@ func main() {
 		fmt.Sscanf(envPort, "%d", &port)
 	}
 
+	store := newRoomStore(uploadDir)
+	next := store.cleanExpired(time.Now())
+	go func() {
+		for {
+			time.Sleep(time.Until(next))
+			next = store.cleanExpired(time.Now())
+		}
+	}()
+	router := newRouter(store, port)
+
+	// 打印局域网启动信息
+	ips := getLocalIPs()
+	fmt.Printf("\n🚀 文件床服务已启动!\n")
+	fmt.Printf("   本地访问:   http://localhost:%d\n", port)
+	for _, ip := range ips {
+		fmt.Printf("   局域网访问: http://%s:%d\n", ip, port)
+	}
+	fmt.Printf("   上传存储目录: %s\n\n", uploadDir)
+
+	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	if err := router.Run(addr); err != nil {
+		fmt.Printf("Failed to run server: %v\n", err)
+	}
+}
+
+func newRoomStore(root string) *roomStore {
+	store := &roomStore{dir: filepath.Join(root, "rooms"), active: make(map[string]*room)}
+	if err := os.MkdirAll(store.dir, 0700); err != nil {
+		panic("Failed to create room directory: " + err.Error())
+	}
+	return store
+}
+
+func newRouter(store *roomStore, port int) *gin.Engine {
 	router := gin.Default()
 	// 设置 64MB 内存缓冲区，超出部分流式落盘，支持大文件上传
 	router.MaxMultipartMemory = 64 << 20
@@ -195,32 +204,22 @@ func main() {
 	corsConfig.ExposeHeaders = []string{"Content-Length", "Content-Range", "Content-Disposition"}
 	router.Use(cors.New(corsConfig))
 
-	api := router.Group("/api")
+	rooms := router.Group("/api/rooms")
+	rooms.POST("", store.create)
+	rooms.POST("/join", store.join)
+	api := rooms.Group("/:room", store.requireRoom)
+	api.GET("/session", func(c *gin.Context) {
+		code, _ := c.Cookie("room_access")
+		ensureDeviceCookie(c)
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"id": currentRoom(c).id, "code": code}})
+	})
+	api.POST("/leave", func(c *gin.Context) {
+		setRoomCookie(c, c.Param("room"), "", -1)
+		c.Status(http.StatusNoContent)
+	})
 	{
 		// SSE 实时事件推送 (剪贴板、文件变动毫秒级推送)
-		api.GET("/events", func(c *gin.Context) {
-			c.Writer.Header().Set("Content-Type", "text/event-stream")
-			c.Writer.Header().Set("Cache-Control", "no-cache")
-			c.Writer.Header().Set("Connection", "keep-alive")
-			c.Writer.Header().Set("Transfer-Encoding", "chunked")
-
-			ch := broker.Subscribe()
-			defer broker.Unsubscribe(ch)
-
-			c.Stream(func(w io.Writer) bool {
-				select {
-				case msg, ok := <-ch:
-					if !ok {
-						return false
-					}
-					c.Writer.WriteString(msg)
-					c.Writer.Flush()
-					return true
-				case <-c.Request.Context().Done():
-					return false
-				}
-			})
-		})
+		api.GET("/events", roomEvents)
 
 		// 局域网信息
 		api.GET("/info", func(c *gin.Context) {
@@ -241,19 +240,20 @@ func main() {
 
 		// 获取文件列表
 		api.GET("/files", func(c *gin.Context) {
-			entries, err := os.ReadDir(uploadDir)
+			entries, err := os.ReadDir(currentRoom(c).dir)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"code": 1, "message": "Failed to read upload directory"})
 				return
 			}
 
+			now := time.Now()
 			files := make([]FileItem, 0, len(entries))
 			for _, entry := range entries {
-				if entry.IsDir() {
+				if !entry.Type().IsRegular() {
 					continue
 				}
 				info, err := entry.Info()
-				if err != nil {
+				if err != nil || expired(info, now) {
 					continue
 				}
 
@@ -271,8 +271,8 @@ func main() {
 					HumanSize:   formatFileSize(info.Size()),
 					ModTime:     info.ModTime(),
 					MimeType:    mimeType,
-					DownloadURL: "/api/download/" + encodedName,
-					PreviewURL:  "/api/preview/" + encodedName,
+					DownloadURL: "/api/rooms/" + c.Param("room") + "/download/" + encodedName,
+					PreviewURL:  "/api/rooms/" + c.Param("room") + "/preview/" + encodedName,
 				})
 			}
 
@@ -314,18 +314,16 @@ func main() {
 			}
 
 			var results []UploadedResult
+			r := currentRoom(c)
 
 			for _, fileHeader := range files {
-				uniqueName := getUniqueFilename(uploadDir, fileHeader.Filename)
-				targetPath := filepath.Join(uploadDir, uniqueName)
-
 				src, err := fileHeader.Open()
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"code": 1, "message": "Failed to open uploaded file: " + err.Error()})
 					return
 				}
 
-				dst, err := os.Create(targetPath)
+				dst, err := store.createUpload(r.dir, fileHeader.Filename)
 				if err != nil {
 					src.Close()
 					c.JSON(http.StatusInternalServerError, gin.H{"code": 1, "message": "Failed to create destination file: " + err.Error()})
@@ -334,24 +332,27 @@ func main() {
 
 				written, err := io.Copy(dst, src)
 				src.Close()
-				dst.Close()
+				if closeErr := dst.Close(); err == nil {
+					err = closeErr
+				}
 
 				if err != nil {
-					os.Remove(targetPath)
+					os.Remove(dst.Name())
 					c.JSON(http.StatusInternalServerError, gin.H{"code": 1, "message": "Failed to save file: " + err.Error()})
 					return
 				}
 
+				uniqueName := filepath.Base(dst.Name())
 				results = append(results, UploadedResult{
 					OriginalName: fileHeader.Filename,
 					SavedName:    uniqueName,
 					Size:         written,
-					DownloadURL:  "/api/download/" + url.PathEscape(uniqueName),
+					DownloadURL:  "/api/rooms/" + c.Param("room") + "/download/" + url.PathEscape(uniqueName),
 				})
 			}
 
-			// 广播文件变动给所有客户端
-			broker.Broadcast("files", `{"action":"upload"}`)
+			// 广播房间内的文件变动
+			currentRoom(c).broker.Broadcast("files", `{"action":"upload"}`)
 
 			c.JSON(http.StatusOK, gin.H{
 				"code":    0,
@@ -364,9 +365,9 @@ func main() {
 		api.GET("/download/:filename", func(c *gin.Context) {
 			filename := c.Param("filename")
 			cleanName := sanitizeFilename(filename)
-			filePath := filepath.Join(uploadDir, cleanName)
+			filePath := filepath.Join(currentRoom(c).dir, cleanName)
 
-			if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			if info, err := os.Lstat(filePath); err != nil || !info.Mode().IsRegular() || expired(info, time.Now()) {
 				c.JSON(http.StatusNotFound, gin.H{"code": 1, "message": "File not found"})
 				return
 			}
@@ -381,9 +382,9 @@ func main() {
 		api.GET("/preview/:filename", func(c *gin.Context) {
 			filename := c.Param("filename")
 			cleanName := sanitizeFilename(filename)
-			filePath := filepath.Join(uploadDir, cleanName)
+			filePath := filepath.Join(currentRoom(c).dir, cleanName)
 
-			if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			if info, err := os.Lstat(filePath); err != nil || !info.Mode().IsRegular() || expired(info, time.Now()) {
 				c.JSON(http.StatusNotFound, gin.H{"code": 1, "message": "File not found"})
 				return
 			}
@@ -392,6 +393,8 @@ func main() {
 			if mimeType != "" {
 				c.Header("Content-Type", mimeType)
 			}
+			c.Header("Content-Security-Policy", "sandbox; default-src 'none'")
+			c.Header("X-Content-Type-Options", "nosniff")
 			c.Header("Content-Disposition", "inline")
 			c.File(filePath)
 		})
@@ -400,9 +403,9 @@ func main() {
 		api.DELETE("/files/:filename", func(c *gin.Context) {
 			filename := c.Param("filename")
 			cleanName := sanitizeFilename(filename)
-			filePath := filepath.Join(uploadDir, cleanName)
+			filePath := filepath.Join(currentRoom(c).dir, cleanName)
 
-			if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			if info, err := os.Lstat(filePath); err != nil || !info.Mode().IsRegular() {
 				c.JSON(http.StatusNotFound, gin.H{"code": 1, "message": "File not found"})
 				return
 			}
@@ -413,7 +416,7 @@ func main() {
 			}
 
 			// 广播文件删除
-			broker.Broadcast("files", `{"action":"delete"}`)
+			currentRoom(c).broker.Broadcast("files", `{"action":"delete"}`)
 
 			c.JSON(http.StatusOK, gin.H{"code": 0, "message": "File deleted successfully"})
 		})
@@ -432,14 +435,14 @@ func main() {
 			deleted := 0
 			for _, fn := range req.Files {
 				cleanName := sanitizeFilename(fn)
-				filePath := filepath.Join(uploadDir, cleanName)
+				filePath := filepath.Join(currentRoom(c).dir, cleanName)
 				if err := os.Remove(filePath); err == nil {
 					deleted++
 				}
 			}
 
 			if deleted > 0 {
-				broker.Broadcast("files", `{"action":"batch-delete"}`)
+				currentRoom(c).broker.Broadcast("files", `{"action":"batch-delete"}`)
 			}
 
 			c.JSON(http.StatusOK, gin.H{
@@ -449,54 +452,9 @@ func main() {
 			})
 		})
 
-		// 文本剪贴板 - 获取
-		api.GET("/clipboard", func(c *gin.Context) {
-			clipboardStore.RLock()
-			defer clipboardStore.RUnlock()
-
-			c.JSON(http.StatusOK, gin.H{
-				"code": 0,
-				"data": gin.H{
-					"content":   clipboardStore.Content,
-					"updatedAt": clipboardStore.UpdatedAt,
-				},
-			})
-		})
-
-		// 文本剪贴板 - 更新
-		type ClipboardReq struct {
-			Content string `json:"content"`
-		}
-		api.POST("/clipboard", func(c *gin.Context) {
-			var req ClipboardReq
-			if err := c.ShouldBindJSON(&req); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"code": 1, "message": "Invalid request body"})
-				return
-			}
-
-			clipboardStore.Lock()
-			clipboardStore.Content = req.Content
-			clipboardStore.UpdatedAt = time.Now()
-			updatedContent := clipboardStore.Content
-			updatedAt := clipboardStore.UpdatedAt
-			clipboardStore.Unlock()
-
-			// 实时广播给所有局域网已连接客户端
-			payload, _ := json.Marshal(gin.H{
-				"content":   updatedContent,
-				"updatedAt": updatedAt,
-			})
-			broker.Broadcast("clipboard", string(payload))
-
-			c.JSON(http.StatusOK, gin.H{
-				"code":    0,
-				"message": "Clipboard updated successfully",
-				"data": gin.H{
-					"content":   clipboardStore.Content,
-					"updatedAt": clipboardStore.UpdatedAt,
-				},
-			})
-		})
+		api.GET("/clipboard", store.listClipboard)
+		api.POST("/clipboard", store.addClipboard)
+		api.DELETE("/clipboard/:id", store.deleteClipboard)
 	}
 
 	// 尝试托管前端静态文件（支持多路径探测）
@@ -518,24 +476,14 @@ func main() {
 		router.StaticFile("/favicon.ico", filepath.Join(frontendDist, "favicon.ico"))
 		router.StaticFile("/favicon.svg", filepath.Join(frontendDist, "favicon.svg"))
 		router.NoRoute(func(c *gin.Context) {
-			if !strings.HasPrefix(c.Request.URL.Path, "/api") {
+			if strings.HasPrefix(c.Request.URL.Path, "/api") {
+				c.Status(http.StatusNotFound)
+			} else {
 				c.File(filepath.Join(frontendDist, "index.html"))
 			}
 		})
 		fmt.Printf("   前端静态资源: 已挂载自 %s\n", frontendDist)
 	}
 
-	// 打印局域网启动信息
-	ips := getLocalIPs()
-	fmt.Printf("\n🚀 文件床服务已启动!\n")
-	fmt.Printf("   本地访问:   http://localhost:%d\n", port)
-	for _, ip := range ips {
-		fmt.Printf("   局域网访问: http://%s:%d\n", ip, port)
-	}
-	fmt.Printf("   上传存储目录: %s\n\n", uploadDir)
-
-	addr := fmt.Sprintf("0.0.0.0:%d", port)
-	if err := router.Run(addr); err != nil {
-		fmt.Printf("Failed to run server: %v\n", err)
-	}
+	return router
 }

@@ -8,21 +8,16 @@ echo "=========================================="
 echo "        局域网文件床 (Local Drop)         "
 echo "=========================================="
 
-# 检查前端 dist 是否已构建
-if [ ! -d "frontend/dist" ]; then
-    echo "检测到前端尚未构建，正在编译前端静态资源..."
+# 源码更新后也要重新构建，避免继续提供旧版公共文件接口。
+if [ ! -f frontend/dist/index.html ] || [ -n "$(find frontend/src frontend/public frontend/index.html frontend/vite.config.ts frontend/package.json frontend/pnpm-lock.yaml -newer frontend/dist/index.html -print -quit)" ]; then
     cd frontend
     pnpm install
     pnpm build
     cd "$DIR"
 fi
 
-# 检查后端二进制是否存在
-if [ ! -f "backend/server" ]; then
-    echo "检测到后端尚未编译，正在编译 Golang 后端..."
-    cd backend
-    go build -o server main.go
-    cd "$DIR"
+if [ ! -x backend/server ] || [ -n "$(find backend -maxdepth 1 \( -name '*.go' -o -name go.mod -o -name go.sum \) -newer backend/server -print -quit)" ]; then
+    (cd backend && go build -o server .)
 fi
 
 echo "正在启动文件床服务..."

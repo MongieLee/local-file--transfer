@@ -1,3 +1,8 @@
+export interface Room {
+  id: string
+  code: string
+}
+
 export interface FileItem {
   name: string
   size: number
@@ -27,7 +32,14 @@ export interface TransferTask {
   loadedBytes: number
 }
 
-export interface ClipboardData {
+export interface ClipboardItem {
+  id: string
   content: string
-  updatedAt: string
+  createdAt: string
+  expiresAt: string
+}
+
+export interface RoomPresence {
+  self: number
+  devices: { id: number; name: string; address: string }[]
 }

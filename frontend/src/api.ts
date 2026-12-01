@@ -1,62 +1,87 @@
 import axios from 'axios'
-import type { FileItem, ServerInfo, ClipboardData } from './types'
+import type { FileItem, ServerInfo, ClipboardItem, Room } from './types'
 
-const apiClient = axios.create({
-  baseURL: '/api',
-  timeout: 300000,
-})
+export async function enterRoom(code?: string, roomId?: string): Promise<Room> {
+  const response = code === undefined
+    ? await axios.post('/api/rooms')
+    : await axios.post('/api/rooms/join', { code, roomId })
+  return response.data.data
+}
 
-export const api = {
-  async getServerInfo(): Promise<ServerInfo> {
-    const res = await apiClient.get<{ code: number; data: ServerInfo }>('/info')
-    return res.data.data
-  },
+export async function restoreRoom(id: string, signal: AbortSignal): Promise<Room> {
+  const response = await axios.get<{ code: number; data: Room }>(
+    `/api/rooms/${encodeURIComponent(id)}/session`, { signal }
+  )
+  return response.data.data
+}
 
-  async getFiles(): Promise<FileItem[]> {
-    const res = await apiClient.get<{ code: number; data: FileItem[] }>('/files')
-    return res.data.data
-  },
+export function roomApi(id: string, signal: AbortSignal, onUnauthorized: () => void) {
+  const apiClient = axios.create({ baseURL: `/api/rooms/${id}`, timeout: 300000, signal })
+  apiClient.interceptors.response.use(undefined, (error) => {
+    if (error.response?.status === 401 && !signal.aborted) onUnauthorized()
+    return Promise.reject(error)
+  })
 
-  async uploadSingleFile(
-    file: File,
-    onProgress: (loaded: number, total: number, rate?: number) => void
-  ): Promise<void> {
-    const formData = new FormData()
-    formData.append('files', file)
+  return {
+    async leave(): Promise<void> {
+      await apiClient.post('/leave')
+    },
+    async getServerInfo(): Promise<ServerInfo> {
+      const res = await apiClient.get<{ code: number; data: ServerInfo }>('/info')
+      const info = res.data.data
+      return { ...info, ips: info.ips ?? [], urls: info.urls ?? [] }
+    },
 
-    await apiClient.post('/upload', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data',
-      },
-      timeout: 0, // 大文件上传取消固定超时，支持超大文件稳定流式传输
-      onUploadProgress: (progressEvent) => {
-        const total = progressEvent.total || file.size
-        const loaded = progressEvent.loaded || 0
-        const rate = (progressEvent as any).rate
-        onProgress(loaded, total, rate)
-      },
-    })
-  },
+    async getFiles(): Promise<FileItem[]> {
+      const res = await apiClient.get<{ code: number; data: FileItem[] }>('/files')
+      return res.data.data
+    },
 
-  async deleteFile(filename: string): Promise<void> {
-    await apiClient.delete(`/files/${encodeURIComponent(filename)}`)
-  },
+    async uploadSingleFile(
+      file: File,
+      onProgress: (loaded: number, total: number, rate?: number) => void
+    ): Promise<void> {
+      const formData = new FormData()
+      formData.append('files', file)
 
-  async batchDeleteFiles(filenames: string[]): Promise<void> {
-    await apiClient.post('/files/batch-delete', { files: filenames })
-  },
+      await apiClient.post('/upload', formData, {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+        },
+        timeout: 0, // 大文件上传取消固定超时，支持超大文件稳定流式传输
+        onUploadProgress: (progressEvent) => {
+          const total = progressEvent.total || file.size
+          const loaded = progressEvent.loaded || 0
+          const rate = (progressEvent as any).rate
+          onProgress(loaded, total, rate)
+        },
+      })
+    },
 
-  async getClipboard(): Promise<ClipboardData> {
-    const res = await apiClient.get<{ code: number; data: ClipboardData }>('/clipboard')
-    return res.data.data
-  },
+    async deleteFile(filename: string): Promise<void> {
+      await apiClient.delete(`/files/${encodeURIComponent(filename)}`)
+    },
 
-  async updateClipboard(content: string): Promise<ClipboardData> {
-    const res = await apiClient.post<{ code: number; data: ClipboardData }>('/clipboard', {
-      content,
-    })
-    return res.data.data
-  },
+    async batchDeleteFiles(filenames: string[]): Promise<void> {
+      await apiClient.post('/files/batch-delete', { files: filenames })
+    },
+
+    async getClipboard(): Promise<ClipboardItem[]> {
+      const res = await apiClient.get<{ code: number; data: ClipboardItem[] }>('/clipboard')
+      return res.data.data
+    },
+
+    async addClipboard(content: string): Promise<ClipboardItem> {
+      const res = await apiClient.post<{ code: number; data: ClipboardItem }>('/clipboard', {
+        content,
+      })
+      return res.data.data
+    },
+    async deleteClipboard(id: string): Promise<void> {
+      await apiClient.delete(`/clipboard/${encodeURIComponent(id)}`)
+    },
+
+  }
 }
 
 export function formatTime(isoStr: string): string {
