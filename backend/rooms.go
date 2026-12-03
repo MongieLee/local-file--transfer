@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -18,6 +20,7 @@ import (
 const roomCodeLength = 6
 
 type room struct {
+	requests int
 	id       string
 	dir      string
 	broker   EventBroker
@@ -68,6 +71,8 @@ func enterRoom(c *gin.Context, id, code string) {
 }
 
 func (s *roomStore) create(c *gin.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for {
 		code := strings.ToUpper(rand.Text()[:roomCodeLength])
 		dir := filepath.Join(s.dir, codeKey(code))
@@ -105,11 +110,14 @@ func (s *roomStore) join(c *gin.Context) {
 		return
 	}
 	code := normalizeCode(req.Code)
-	r := s.lookup(code)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.lookupLocked(code)
 	if r == nil || (req.RoomID != "" && req.RoomID != r.id) {
-		c.JSON(http.StatusForbidden, gin.H{"code": 1, "message": "房间码无效，请核对后重试"})
+		c.JSON(http.StatusForbidden, gin.H{"code": 1, "message": "房间码无效或房间已解散，请核对后重试"})
 		return
 	}
+	touchRoom(r, time.Now())
 	enterRoom(c, r.id, code)
 }
 
@@ -117,11 +125,23 @@ func (s *roomStore) requireRoom(c *gin.Context) {
 	id := c.Param("room")
 	code, _ := c.Cookie("room_access")
 	c.Header("Cache-Control", "private, no-store")
-	if r := s.lookup(code); r != nil && r.id == id {
+	s.mu.Lock()
+	r := s.lookupLocked(code)
+	if r != nil && r.id == id {
+		r.requests++
+		touchRoom(r, time.Now())
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			r.requests--
+			touchRoom(r, time.Now())
+			s.mu.Unlock()
+		}()
 		c.Set("room", r)
 		c.Next()
 		return
 	}
+	s.mu.Unlock()
 	// A shared download link opens the join form on a new device.
 	if c.FullPath() == "/api/rooms/:room/download/:filename" && strings.Contains(c.GetHeader("Accept"), "text/html") {
 		target := url.Values{"room": {id}, "file": {c.Param("filename")}}
@@ -133,12 +153,19 @@ func (s *roomStore) requireRoom(c *gin.Context) {
 }
 
 func (s *roomStore) lookup(code string) *room {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lookupLocked(code)
+}
+
+func (s *roomStore) lookupLocked(code string) *room {
 	if !validCode(code) {
 		return nil
 	}
 	dir := filepath.Join(s.dir, codeKey(code))
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(dir, "retired")); err == nil {
+		return nil
+	}
 	if r := s.active[dir]; r != nil {
 		return r
 	}
@@ -156,4 +183,11 @@ func (s *roomStore) lookup(code string) *room {
 
 func currentRoom(c *gin.Context) *room {
 	return c.MustGet("room").(*room)
+}
+
+// The ID file's modification time persists the latest activity across restarts.
+func touchRoom(r *room, now time.Time) {
+	if err := os.Chtimes(filepath.Join(filepath.Dir(r.dir), "id"), now, now); err != nil {
+		log.Printf("保存房间活动时间失败: %v", err)
+	}
 }

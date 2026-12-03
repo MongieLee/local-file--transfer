@@ -1500,3 +1500,5 @@ body {
   color: #6c757d;
 }
 .clipboard-length-exceeded { color: #a4412c; }
+
+.room-leave-dialog .room-lifecycle-note { margin: 0 0 16px; color: #606870; font-size: 0.74rem; }

@@ -172,6 +172,7 @@ func roomEvents(c *gin.Context) {
 				return
 			}
 		case <-heartbeat.C:
+			touchRoom(r, time.Now())
 			if !send(": heartbeat\n\n") {
 				return
 			}

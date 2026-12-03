@@ -931,7 +931,7 @@ onUnmounted(() => {
               <div>
                 <h2 class="pixel-device-title">扫码加入当前房间</h2>
                 <p class="pixel-device-subtitle">
-                  连接同一局域网后扫码，即可自动加入当前房间
+                  连接同一局域网后扫码，即可自动加入当前房间。连续 3 天无人使用且内容已清空后，房间自动解散。
                 </p>
               </div>
 
@@ -1002,7 +1002,7 @@ onUnmounted(() => {
         <button type="button" class="pixel-btn pixel-btn-icon" aria-label="关闭退出提示"
           :disabled="leaving" @click="cancelLeave"><X :size="14" /></button>
       </div>
-      <p id="leave-description">重新加入时需要输入房间码，建议先复制或截图保存。</p>
+      <p id="leave-description">重新加入时需要房间码或二维码，请先保存。</p>
       <div class="room-leave-code">
         <code class="room-leave-code-value" aria-label="当前房间码">{{ room.code }}</code>
         <button type="button" class="pixel-btn" @click="copyLeaveCode">
@@ -1018,6 +1018,7 @@ onUnmounted(() => {
         {{ leaveQrLoading ? '正在获取房间二维码…' : '暂未获取到房间二维码，请先复制保存房间码。' }}
       </p>
       <p v-if="leaveCopyError" class="room-leave-copy-error" role="status">{{ leaveCopyError }}</p>
+      <p class="room-lifecycle-note">房间连续 3 天无人使用且内容已清空后，会自动解散，原房间码和二维码随之失效。</p>
       <div class="room-leave-actions">
         <button type="button" class="pixel-btn" autofocus :disabled="leaving" @click="cancelLeave">继续留在房间</button>
         <button type="button" class="pixel-btn pixel-btn-primary" :disabled="leaving" @click="leaveRoom">
