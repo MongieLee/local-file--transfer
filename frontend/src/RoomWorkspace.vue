@@ -196,7 +196,7 @@ async function copyRoomInvite() {
     }
   }
   const invitation = [
-    '我邀请您加入 PixelDrop 闪传房间，一起传文件、共享剪贴板。',
+    '我邀请您加入 PixelDrop 闪传房间，一起传文件、分享信息。',
     `房间码：${props.room.code}`,
     '连接同一局域网后，点击链接直接加入：',
     roomInviteUrl.value,
@@ -406,6 +406,7 @@ function onFileSelect(e: Event) {
 
 // 快捷粘贴
 function handlePaste(e: ClipboardEvent) {
+  if (currentMenu.value !== 'files') return
   if ((e.target as HTMLElement)?.tagName === 'TEXTAREA') return
   if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
     e.preventDefault()
@@ -604,7 +605,7 @@ onUnmounted(() => {
         >
           <span v-if="currentMenu === 'clipboard'">▶</span>
           <ClipboardList v-else :size="16" />
-          <span>共享剪贴板</span>
+          <span>信息</span>
         </button>
 
         <button
@@ -982,7 +983,7 @@ onUnmounted(() => {
         @click="navigate('clipboard')"
       >
         <ClipboardList :size="18" />
-        <span>共享文本</span>
+        <span>信息</span>
       </button>
 
       <button

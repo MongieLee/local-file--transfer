@@ -21,7 +21,7 @@ router.afterEach((to, _from, failure) => {
   if (failure) return
   const titles: Record<string, string> = {
     files: '文件互传',
-    clipboard: '共享剪贴板',
+    clipboard: '信息',
     devices: '设备连接',
   }
   const menu = typeof to.params.menu === 'string' ? titles[to.params.menu] : undefined

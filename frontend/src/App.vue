@@ -228,7 +228,7 @@ async function enter(action: 'create' | 'join') {
       </div>
 
       <footer class="landing-footer">
-        <span><LockKeyhole :size="14" />文件与剪贴板仅在房间内共享</span>
+        <span><LockKeyhole :size="14" />文件与信息仅在房间内共享</span>
         <span>请将设备连接到同一局域网</span>
       </footer>
     </div>
